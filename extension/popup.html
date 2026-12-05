@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Google Flow Studio Bridge</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="wrap">
+      <header class="head">
+        <div class="brand">
+          <img class="brand-icon" src="icons/icon48.png" alt="Flow" />
+          <div>
+            <div class="title">Google Flow Studio</div>
+            <div class="sub" id="status-text">检查连接中…</div>
+          </div>
+        </div>
+        <span class="status-pill" id="status-pill">
+          <span class="dot" id="status-dot"></span>
+          <span id="tab-badge">等待连接</span>
+        </span>
+      </header>
+
+      <section class="card">
+        <label class="lbl" for="token">配对密钥（从 Antigravity 面板一键复制）</label>
+        <div class="input-row">
+          <input id="token" type="password" placeholder="粘贴 Bridge Token…" class="mono" autocomplete="off" />
+          <button id="btn-toggle-token" class="btn ghost" type="button" title="显示或隐藏密钥">显示</button>
+        </div>
+
+        <details class="adv">
+          <summary>高级：自定义本地桥接地址</summary>
+          <input id="ws-url" type="text" placeholder="ws://127.0.0.1:19420/ws" class="mono" style="margin-top:6px" />
+        </details>
+
+        <button id="btn-save" class="btn primary full" type="button">保存并连接 Antigravity</button>
+      </section>
+
+      <section class="card">
+        <div class="lbl">Google Flow 后台标签页</div>
+        <div class="btn-grid">
+          <button id="btn-bg-tab" class="btn" type="button">后台打开</button>
+          <button id="btn-focus-tab" class="btn" type="button">前台登录</button>
+          <button id="btn-probe" class="btn" type="button">检测页面</button>
+        </div>
+        <div id="probe-box" class="probe-box hidden"></div>
+      </section>
+
+      <details class="card log-card">
+        <summary class="lbl" style="cursor:pointer;user-select:none">运行日志</summary>
+        <pre id="log-box" class="log-box">等待事件…</pre>
+      </details>
+    </div>
+    <script src="popup.js"></script>
+  </body>
+</html>

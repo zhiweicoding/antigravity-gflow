@@ -1,0 +1,29 @@
+{
+  "mcpServers": {
+    "studio": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "${PLUGIN_ROOT}/server",
+        "run",
+        "python",
+        "server.py",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ]
+    },
+    "cli": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "${PLUGIN_ROOT}/server",
+        "run",
+        "python",
+        "launch_gflow_mcp.py"
+      ],
+      "env": {
+        "GFLOW_CLI_UPDATE_CHECK": "0"
+      }
+    }
+  }
+}

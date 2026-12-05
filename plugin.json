@@ -1,0 +1,23 @@
+{
+  "name": "gflow",
+  "displayName": "Google Flow Studio",
+  "description": "Cross-platform Google Flow (Veo / Nano Banana / Imagen) workbench & MCP plugin for Antigravity (macOS / Windows / Linux): drive your already-open Chrome via a silent background-tab MV3 extension (zero focus stealing, zero Docker) plus optional gflow-cli integration.",
+  "version": "0.3.0",
+  "logo": "assets/logo.svg",
+  "license": "MIT",
+  "keywords": [
+    "google-flow",
+    "gflow",
+    "veo",
+    "nano-banana",
+    "chrome-extension",
+    "video-generation",
+    "image-generation",
+    "mcp-app"
+  ],
+  "suggestedPrompts": [
+    "打开 Google Flow Studio 面板查看 Chrome 扩展配对密钥与后台标签页状态",
+    "检测我 Chrome 后台的 Google Flow 标签页是否就绪",
+    "用 Chrome 后台标签页在 Google Flow 生成一段 9:16 8 秒视频，设置最高积分上限防超扣"
+  ]
+}

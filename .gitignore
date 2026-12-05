@@ -1,0 +1,15 @@
+# Python
+server/.venv/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node / UI
+ui/node_modules/
+
+# Local runtime / secrets
+.data/
+.env
+.env.*
+*.log
+.DS_Store
