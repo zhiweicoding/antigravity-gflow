@@ -35,8 +35,10 @@ from gflow_bridge import (  # noqa: E402
     STATIC_MODELS_CATALOG,
     JobManager,
     build_generation_args,
+    extract_video_frame_to_file,
     launch_auth_login_terminal,
     load_safe_image_preview,
+    load_safe_video_chunk,
     resolve_gflow_bin,
     run_gflow_command,
 )
@@ -164,7 +166,7 @@ async def _get_models_catalog(gflow_bin: Optional[str], force: bool = False) -> 
     return _cached_models or STATIC_MODELS_CATALOG
 
 
-def _annotate_media_rows(rows: Any, limit: int = 25) -> list[dict[str, Any]]:
+def _annotate_media_rows(rows: Any, limit: int = 25, media_type: str = "") -> list[dict[str, Any]]:
     if isinstance(rows, dict):
         items = rows.get("items") or rows.get("images") or rows.get("videos") or rows.get("errors") or []
     elif isinstance(rows, list):
@@ -177,6 +179,8 @@ def _annotate_media_rows(rows: Any, limit: int = 25) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         row = dict(item)
+        if media_type and not row.get("media_type"):
+            row["media_type"] = media_type
         lp = row.get("local_path")
         if isinstance(lp, str) and lp.strip():
             p = Path(lp)
@@ -189,11 +193,13 @@ def _annotate_media_rows(rows: Any, limit: int = 25) -> list[dict[str, Any]]:
                     pass
         else:
             row["local_exists"] = False
-        prompt_val = row.pop("prompt", None)
-        if isinstance(prompt_val, str) and len(prompt_val) > 400:
-            row["prompt_preview"] = prompt_val[:400] + "…"
+        prompt_val = row.get("prompt")
+        if isinstance(prompt_val, str):
+            row["prompt"] = prompt_val[:3000]
+            row["prompt_preview"] = (prompt_val[:220] + "…") if len(prompt_val) > 220 else prompt_val
         else:
-            row["prompt_preview"] = prompt_val or ""
+            row["prompt"] = ""
+            row["prompt_preview"] = ""
         out.append(row)
     return out
 
@@ -224,6 +230,15 @@ async def _fetch_catalog_kind(
     if not gflow_bin:
         return {"ok": True, "kind": kind, "count": 0, "items": []}
     capped = max(1, min(int(limit), 100))
+    if kind == "all":
+        v_res, i_res = await asyncio.gather(
+            _fetch_catalog_kind(gflow_bin, "videos", limit=capped, search=search),
+            _fetch_catalog_kind(gflow_bin, "images", limit=capped, search=search),
+        )
+        merged = list(v_res.get("items") or []) + list(i_res.get("items") or [])
+        merged.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
+        merged = merged[:capped]
+        return {"ok": True, "kind": "all", "count": len(merged), "items": merged}
     if kind == "projects":
         items = await _fetch_projects(gflow_bin, limit=capped)
     elif kind in {"videos", "images", "errors"}:
@@ -236,7 +251,8 @@ async def _fetch_catalog_kind(
                 "items": [],
                 "error": (res["stderr"] or res["stdout"] or f"Exit {res['returncode']}").strip()[:400],
             }
-        items = _annotate_media_rows(res["parsed"], limit=capped)
+        mtype = "video" if kind == "videos" else ("image" if kind == "images" else "error")
+        items = _annotate_media_rows(res["parsed"], limit=capped, media_type=mtype)
     else:
         return {"ok": False, "kind": kind, "items": [], "error": f"Unknown catalog kind: {kind}"}
 
@@ -246,7 +262,17 @@ async def _fetch_catalog_kind(
         for row in items:
             haystack = " ".join(
                 str(row.get(k) or "")
-                for k in ("prompt", "title", "media_id", "project_id", "model", "local_path", "error", "message")
+                for k in (
+                    "prompt",
+                    "prompt_preview",
+                    "title",
+                    "media_id",
+                    "project_id",
+                    "model",
+                    "local_path",
+                    "error",
+                    "message",
+                )
             ).lower()
             if q in haystack:
                 filtered.append(row)
@@ -407,8 +433,8 @@ async def _collect_studio_state(
         _fetch_profiles(gflow_bin),
         _get_models_catalog(gflow_bin),
         _fetch_projects(gflow_bin, limit=30),
-        _fetch_catalog_kind(gflow_bin, "videos", limit=20),
-        _fetch_catalog_kind(gflow_bin, "images", limit=20),
+        _fetch_catalog_kind(gflow_bin, "videos", limit=30),
+        _fetch_catalog_kind(gflow_bin, "images", limit=30),
         run_gflow_command(gflow_bin, ["data", "stats", "--json"], timeout=15.0),
     )
 
@@ -649,11 +675,11 @@ async def gflow_list_models(refresh: bool = False) -> types.CallToolResult:
 @mcp.tool(
     name="gflow_list_catalog",
     title="Browse Google Flow Catalog",
-    description="Query the local gflow SQLite catalog offline: kind in ('videos', 'images', 'projects', 'errors'), optional search filter and limit (1-100).",
+    description="Query the local gflow SQLite catalog offline: kind in ('all', 'videos', 'images', 'projects', 'errors'), optional search filter and limit (1-100).",
     meta=MODEL_AND_APP_META,
 )
 async def gflow_list_catalog(
-    kind: Literal["videos", "images", "projects", "errors"] = "videos",
+    kind: Literal["all", "videos", "images", "projects", "errors"] = "videos",
     limit: int = 25,
     search: str = "",
 ) -> types.CallToolResult:
@@ -971,13 +997,7 @@ async def app_rotate_bridge_token() -> types.CallToolResult:
     return _ok_result("ok", {"ok": True, "state": state})
 
 
-@mcp.tool(
-    name="app_get_media_preview",
-    title="Studio Image Preview",
-    description="App-only safe image thumbnail loader for catalog or output files.",
-    meta=APP_ONLY_META,
-)
-async def app_get_media_preview(local_path: str) -> types.CallToolResult:
+def _allowed_media_scope() -> tuple[set[str], list[Path]]:
     cfg = load_settings()
     allowed_dirs = [
         Path(os.path.expanduser(str(cfg.get("default_out_dir") or ""))),
@@ -988,9 +1008,81 @@ async def app_get_media_preview(local_path: str) -> types.CallToolResult:
         | cli_job_manager.known_output_paths()
         | ext_bridge.known_output_paths()
     )
-    res = await asyncio.to_thread(load_safe_image_preview, local_path, allowed_exact, allowed_dirs)
+    return allowed_exact, allowed_dirs
+
+
+@mcp.tool(
+    name="app_get_media_preview",
+    title="Studio Media Thumbnail Preview",
+    description="App-only safe image & video cover thumbnail loader for catalog or output files.",
+    meta=APP_ONLY_META,
+)
+async def app_get_media_preview(local_path: str) -> types.CallToolResult:
+    allowed_exact, allowed_dirs = _allowed_media_scope()
+    thumbs_dir = get_data_dir() / "thumbs"
+    res = await asyncio.to_thread(
+        load_safe_image_preview,
+        local_path,
+        allowed_exact,
+        allowed_dirs,
+        thumbs_dir,
+    )
     if not res.get("ok"):
         return _error_result(str(res.get("error") or "Preview unavailable"), res)
+    return _ok_result("ok", res)
+
+
+@mcp.tool(
+    name="app_get_video_chunk",
+    title="Studio Inline Video Stream Chunk",
+    description="App-only bounded binary chunk reader for playing local Flow videos inline inside the Studio player.",
+    meta=APP_ONLY_META,
+)
+async def app_get_video_chunk(
+    local_path: str,
+    offset: int = 0,
+    length: int = 2 * 1024 * 1024,
+) -> types.CallToolResult:
+    allowed_exact, allowed_dirs = _allowed_media_scope()
+    res = await asyncio.to_thread(
+        load_safe_video_chunk,
+        local_path,
+        allowed_exact,
+        allowed_dirs,
+        offset=offset,
+        length=length,
+    )
+    if not res.get("ok"):
+        return _error_result(str(res.get("error") or "Video unavailable"), res)
+    return _ok_result("ok", res)
+
+
+@mcp.tool(
+    name="app_extract_video_frame",
+    title="Studio Extract Video Frame",
+    description="App-only helper to extract the first frame, last frame, or an exact paused timestamp frame from a local video as a lossless PNG ready for I2V / R2V chaining.",
+    meta=APP_ONLY_META,
+)
+async def app_extract_video_frame(
+    local_path: str,
+    mode: Literal["first", "last", "timestamp"] = "last",
+    timestamp_sec: Optional[float] = None,
+) -> types.CallToolResult:
+    allowed_exact, allowed_dirs = _allowed_media_scope()
+    uploads_dir = get_data_dir() / "uploads"
+    res = await asyncio.to_thread(
+        extract_video_frame_to_file,
+        local_path,
+        allowed_exact,
+        allowed_dirs,
+        uploads_dir,
+        mode=mode,
+        timestamp_sec=timestamp_sec,
+    )
+    if not res.get("ok"):
+        return _error_result(str(res.get("error") or "Frame extraction failed"), res)
+    if res.get("local_path"):
+        _catalog_allowed_paths.add(str(res["local_path"]))
     return _ok_result("ok", res)
 
 
@@ -1067,12 +1159,12 @@ async def app_upload_input_file(filename: str, data_base64: str) -> types.CallTo
 
 @mcp.tool(
     name="app_open_folder",
-    title="Studio Reveal Folder in OS",
-    description="App-only helper to reveal the Chrome extension directory or output directory in Finder / Explorer.",
+    title="Studio Reveal Folder or Open File in OS",
+    description="App-only helper to reveal the Chrome extension directory, output directory, file parent folder, or open a generated media file in the OS default player.",
     meta=APP_ONLY_META,
 )
 async def app_open_folder(
-    target: Literal["extension", "output", "file_parent"] = "extension",
+    target: Literal["extension", "output", "file_parent", "file"] = "extension",
     file_path: str = "",
 ) -> types.CallToolResult:
     cfg = load_settings()
@@ -1084,15 +1176,13 @@ async def app_open_folder(
         folder = out_dir
     else:
         raw = Path(os.path.expanduser(file_path.strip())).resolve() if file_path.strip() else out_dir
-        allowed_exact = (
-            set(_catalog_allowed_paths)
-            | cli_job_manager.known_output_paths()
-            | ext_bridge.known_output_paths()
+        allowed_exact, allowed_dirs = _allowed_media_scope()
+        is_allowed = str(raw) in allowed_exact or raw == out_dir or any(
+            d.resolve() in raw.parents for d in allowed_dirs if d.exists()
         )
-        is_allowed = str(raw) in allowed_exact or raw == out_dir or out_dir in raw.parents
         if not is_allowed:
-            return _error_result("只能打开输出目录或已记录的生成素材所在文件夹。")
-        folder = raw.parent if raw.is_file() else raw
+            return _error_result("只能打开输出目录或已记录的生成素材。")
+        folder = raw if (target == "file" and raw.is_file()) else (raw.parent if raw.is_file() else raw)
 
     if not folder.exists():
         return _error_result(f"目录不存在：{folder}")

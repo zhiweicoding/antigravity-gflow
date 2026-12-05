@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import mimetypes
 import os
@@ -12,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -21,7 +23,9 @@ from typing import Any, Callable, Optional
 
 MAX_LOG_CHARS = 16_000
 MAX_PREVIEW_BYTES = 4 * 1024 * 1024
+MAX_VIDEO_PLAYBACK_BYTES = 60 * 1024 * 1024
 ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+ALLOWED_VIDEO_EXTS = {".mp4", ".mov", ".webm", ".m4v"}
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 # Canonical model name -> CLI alias + capabilities fallback (kept aligned with `gflow models --json`)
@@ -590,24 +594,42 @@ def build_generation_args(
     )
 
 
-def load_safe_image_preview(
+def resolve_ffmpeg_bin() -> Optional[str]:
+    """Locate ffmpeg for video thumbnailing and frame extraction (cross-platform)."""
+    env_bin = os.environ.get("FFMPEG_BIN", "").strip()
+    candidates: list[str] = []
+    if env_bin:
+        candidates.append(os.path.expanduser(env_bin))
+    found = shutil.which("ffmpeg")
+    if found:
+        candidates.append(found)
+    if sys.platform != "win32":
+        candidates.extend(["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"])
+    for cand in candidates:
+        p = Path(cand)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    return None
+
+
+def _resolve_allowed_media_path(
     file_path: str,
     allowed_exact_paths: set[str],
     allowed_dirs: list[Path],
-) -> dict[str, Any]:
-    """Read a small local image as a base64 data URI only if it is within allowed media scope."""
+    allowed_exts: set[str],
+) -> tuple[Optional[Path], Optional[str]]:
     if not file_path or not file_path.strip():
-        return {"ok": False, "error": "Empty file path"}
+        return None, "Empty file path"
     try:
         resolved = Path(os.path.expanduser(file_path.strip())).resolve(strict=True)
     except OSError:
-        return {"ok": False, "error": "File does not exist"}
+        return None, "File does not exist"
 
     if not resolved.is_file():
-        return {"ok": False, "error": "Path is not a file"}
+        return None, "Path is not a file"
 
-    if resolved.suffix.lower() not in ALLOWED_IMAGE_EXTS:
-        return {"ok": False, "error": f"Unsupported preview type: {resolved.suffix}"}
+    if resolved.suffix.lower() not in allowed_exts:
+        return None, f"Unsupported preview type: {resolved.suffix}"
 
     allowed = str(resolved) in allowed_exact_paths
     if not allowed:
@@ -621,10 +643,150 @@ def load_safe_image_preview(
                 continue
 
     if not allowed:
-        return {"ok": False, "error": "Path is outside catalog/output allowlist"}
+        return None, "Path is outside catalog/output allowlist"
+    return resolved, None
 
+
+def _run_ffmpeg_frame(
+    ffmpeg_bin: str,
+    video_path: Path,
+    out_path: Path,
+    *,
+    seek_args: list[str],
+    scale_width: Optional[int] = None,
+    quality: int = 3,
+) -> bool:
+    cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y", *seek_args, "-i", str(video_path), "-frames:v", "1"]
+    if scale_width:
+        cmd.extend(["-vf", f"scale='min({scale_width},iw)':-2"])
+    if out_path.suffix.lower() in {".jpg", ".jpeg"}:
+        cmd.extend(["-q:v", str(quality)])
+    cmd.append(str(out_path))
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=15)
+        return res.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0
+    except Exception:
+        return False
+
+
+def _extract_video_poster_bytes(video_path: Path, cache_dir: Optional[Path] = None) -> tuple[Optional[bytes], Optional[str]]:
+    stat = video_path.stat()
+    key = hashlib.sha1(f"{video_path}|{stat.st_mtime_ns}|{stat.st_size}".encode("utf-8")).hexdigest()[:18]
+    cached_thumb: Optional[Path] = None
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cached_thumb = cache_dir / f"vthumb_{key}.jpg"
+        if cached_thumb.is_file() and cached_thumb.stat().st_size > 0:
+            return cached_thumb.read_bytes(), None
+
+    ffmpeg_bin = resolve_ffmpeg_bin()
+    if ffmpeg_bin:
+        target = cached_thumb
+        tmp_dir: Optional[tempfile.TemporaryDirectory[str]] = None
+        if target is None:
+            tmp_dir = tempfile.TemporaryDirectory(prefix="gflow_thumb_")
+            target = Path(tmp_dir.name) / "thumb.jpg"
+        try:
+            tmp_out = target.with_suffix(f".{uuid.uuid4().hex[:6]}.jpg")
+            ok = _run_ffmpeg_frame(ffmpeg_bin, video_path, tmp_out, seek_args=["-ss", "0.2"], scale_width=560, quality=4)
+            if not ok:
+                ok = _run_ffmpeg_frame(ffmpeg_bin, video_path, tmp_out, seek_args=["-ss", "0"], scale_width=560, quality=4)
+            if ok:
+                data = tmp_out.read_bytes()
+                if cached_thumb is not None:
+                    os.replace(tmp_out, cached_thumb)
+                else:
+                    try:
+                        tmp_out.unlink()
+                    except OSError:
+                        pass
+                return data, None
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
+        finally:
+            if tmp_dir is not None:
+                tmp_dir.cleanup()
+
+    # macOS QuickLook fallback if ffmpeg is unavailable
+    if sys.platform == "darwin" and shutil.which("qlmanage"):
+        with tempfile.TemporaryDirectory(prefix="gflow_ql_") as td:
+            try:
+                res = subprocess.run(
+                    ["qlmanage", "-t", "-s", "560", "-o", td, str(video_path)],
+                    capture_output=True,
+                    timeout=15,
+                )
+                if res.returncode == 0:
+                    pngs = list(Path(td).glob("*.png"))
+                    if pngs and pngs[0].stat().st_size > 0:
+                        data = pngs[0].read_bytes()
+                        if cached_thumb is not None:
+                            cached_thumb.write_bytes(data)
+                        return data, None
+            except Exception:
+                pass
+
+    return None, "ffmpeg not found for video thumbnail extraction"
+
+
+def load_safe_image_preview(
+    file_path: str,
+    allowed_exact_paths: set[str],
+    allowed_dirs: list[Path],
+    cache_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Read a local image or extracted video cover thumbnail as a base64 data URI within allowed media scope."""
+    resolved, err = _resolve_allowed_media_path(
+        file_path,
+        allowed_exact_paths,
+        allowed_dirs,
+        ALLOWED_IMAGE_EXTS | ALLOWED_VIDEO_EXTS,
+    )
+    if err or resolved is None:
+        return {"ok": False, "error": err or "Preview unavailable"}
+
+    ext = resolved.suffix.lower()
     size = resolved.stat().st_size
+
+    if ext in ALLOWED_VIDEO_EXTS:
+        poster_bytes, v_err = _extract_video_poster_bytes(resolved, cache_dir=cache_dir)
+        if v_err or not poster_bytes:
+            return {"ok": False, "error": v_err or "Failed to extract video cover"}
+        mime = "image/png" if poster_bytes.startswith(b"\x89PNG") else "image/jpeg"
+        b64 = base64.b64encode(poster_bytes).decode("ascii")
+        return {
+            "ok": True,
+            "path": str(resolved),
+            "kind": "video_poster",
+            "mime": mime,
+            "size_bytes": len(poster_bytes),
+            "video_size_bytes": size,
+            "data_uri": f"data:{mime};base64,{b64}",
+        }
+
     if size > MAX_PREVIEW_BYTES:
+        # Try downscaling oversized local PNG/JPG into a lightweight cached JPEG thumbnail
+        ffmpeg_bin = resolve_ffmpeg_bin()
+        if ffmpeg_bin and cache_dir is not None:
+            stat = resolved.stat()
+            key = hashlib.sha1(f"{resolved}|{stat.st_mtime_ns}|{stat.st_size}".encode("utf-8")).hexdigest()[:18]
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            thumb = cache_dir / f"ithumb_{key}.jpg"
+            if not (thumb.is_file() and thumb.stat().st_size > 0):
+                _run_ffmpeg_frame(ffmpeg_bin, resolved, thumb, seek_args=[], scale_width=960, quality=3)
+            if thumb.is_file() and 0 < thumb.stat().st_size <= MAX_PREVIEW_BYTES:
+                tb = thumb.read_bytes()
+                return {
+                    "ok": True,
+                    "path": str(resolved),
+                    "kind": "image_thumb",
+                    "mime": "image/jpeg",
+                    "size_bytes": len(tb),
+                    "data_uri": f"data:image/jpeg;base64,{base64.b64encode(tb).decode('ascii')}",
+                }
         return {
             "ok": False,
             "error": f"Image too large for inline preview ({size // 1024} KB > {MAX_PREVIEW_BYTES // 1024} KB)",
@@ -636,9 +798,128 @@ def load_safe_image_preview(
     return {
         "ok": True,
         "path": str(resolved),
+        "kind": "image",
         "mime": mime,
         "size_bytes": size,
         "data_uri": f"data:{mime};base64,{b64}",
+    }
+
+
+def load_safe_video_chunk(
+    file_path: str,
+    allowed_exact_paths: set[str],
+    allowed_dirs: list[Path],
+    *,
+    offset: int = 0,
+    length: int = 2 * 1024 * 1024,
+) -> dict[str, Any]:
+    """Read a bounded binary chunk of a local video for smooth in-webview Blob playback."""
+    resolved, err = _resolve_allowed_media_path(
+        file_path,
+        allowed_exact_paths,
+        allowed_dirs,
+        ALLOWED_VIDEO_EXTS,
+    )
+    if err or resolved is None:
+        return {"ok": False, "error": err or "Video unavailable"}
+
+    total = resolved.stat().st_size
+    if total <= 0:
+        return {"ok": False, "error": "Video file is empty"}
+    if total > MAX_VIDEO_PLAYBACK_BYTES:
+        return {
+            "ok": False,
+            "error": f"视频文件较大 ({total // (1024 * 1024)} MB > {MAX_VIDEO_PLAYBACK_BYTES // (1024 * 1024)} MB)，请点击“系统播放器打开”观看。",
+            "total_bytes": total,
+        }
+
+    safe_offset = max(0, int(offset))
+    safe_length = max(65_536, min(int(length), 4 * 1024 * 1024))
+    with resolved.open("rb") as fh:
+        fh.seek(safe_offset)
+        chunk = fh.read(safe_length)
+
+    mime, _ = mimetypes.guess_type(str(resolved))
+    if not mime or not mime.startswith("video/"):
+        mime = "video/mp4"
+    next_offset = safe_offset + len(chunk)
+    return {
+        "ok": True,
+        "path": str(resolved),
+        "mime": mime,
+        "total_bytes": total,
+        "offset": safe_offset,
+        "chunk_bytes": len(chunk),
+        "next_offset": next_offset,
+        "done": next_offset >= total or len(chunk) == 0,
+        "data_base64": base64.b64encode(chunk).decode("ascii"),
+    }
+
+
+def extract_video_frame_to_file(
+    file_path: str,
+    allowed_exact_paths: set[str],
+    allowed_dirs: list[Path],
+    output_dir: Path,
+    *,
+    mode: str = "last",
+    timestamp_sec: Optional[float] = None,
+) -> dict[str, Any]:
+    """Extract first, last, or timestamped frame from a local video as a lossless PNG for I2V / R2V chaining."""
+    resolved, err = _resolve_allowed_media_path(
+        file_path,
+        allowed_exact_paths,
+        allowed_dirs,
+        ALLOWED_VIDEO_EXTS,
+    )
+    if err or resolved is None:
+        return {"ok": False, "error": err or "Video unavailable"}
+
+    ffmpeg_bin = resolve_ffmpeg_bin()
+    if not ffmpeg_bin:
+        return {"ok": False, "error": "未检测到 ffmpeg，无法自动抽帧。请安装 ffmpeg（macOS: brew install ffmpeg）。"}
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    clean_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", resolved.stem).strip("._")[:48] or "video"
+    tag = mode if mode in {"first", "last", "timestamp"} else "last"
+    out_png = (output_dir / f"{uuid.uuid4().hex[:8]}_{clean_stem}_{tag}.png").resolve()
+
+    if tag == "first":
+        ok = _run_ffmpeg_frame(ffmpeg_bin, resolved, out_png, seek_args=["-ss", "0.05"])
+        if not ok:
+            ok = _run_ffmpeg_frame(ffmpeg_bin, resolved, out_png, seek_args=["-ss", "0"])
+    elif tag == "timestamp" and timestamp_sec is not None:
+        ts = max(0.0, float(timestamp_sec))
+        ok = _run_ffmpeg_frame(ffmpeg_bin, resolved, out_png, seek_args=["-ss", f"{ts:.3f}"])
+        if not ok:
+            ok = _run_ffmpeg_frame(ffmpeg_bin, resolved, out_png, seek_args=["-ss", "0"])
+    else:
+        ok = _run_ffmpeg_frame(ffmpeg_bin, resolved, out_png, seek_args=["-sseof", "-0.12"])
+        if not ok:
+            ok = _run_ffmpeg_frame(ffmpeg_bin, resolved, out_png, seek_args=["-sseof", "-0.5"])
+        if not ok:
+            ok = _run_ffmpeg_frame(ffmpeg_bin, resolved, out_png, seek_args=["-ss", "0"])
+
+    if not ok or not out_png.is_file():
+        return {"ok": False, "error": "视频抽帧失败，请检查文件是否完整。"}
+
+    # Generate lightweight inline preview JPEG alongside lossless PNG
+    preview_uri = ""
+    with tempfile.TemporaryDirectory(prefix="gflow_fprev_") as td:
+        jpg = Path(td) / "prev.jpg"
+        if _run_ffmpeg_frame(ffmpeg_bin, out_png, jpg, seek_args=[], scale_width=480, quality=4):
+            preview_uri = f"data:image/jpeg;base64,{base64.b64encode(jpg.read_bytes()).decode('ascii')}"
+    if not preview_uri and out_png.stat().st_size <= MAX_PREVIEW_BYTES:
+        preview_uri = f"data:image/png;base64,{base64.b64encode(out_png.read_bytes()).decode('ascii')}"
+
+    return {
+        "ok": True,
+        "local_path": str(out_png),
+        "filename": out_png.name,
+        "mode": tag,
+        "timestamp_sec": timestamp_sec,
+        "size_bytes": out_png.stat().st_size,
+        "preview_data_uri": preview_uri,
     }
 
 

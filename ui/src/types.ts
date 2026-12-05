@@ -53,6 +53,7 @@ export interface ProjectItem {
 
 export interface MediaItem {
   media_id?: string;
+  media_type?: "video" | "image" | "error";
   profile?: string;
   project_id?: string;
   prompt?: string | null;

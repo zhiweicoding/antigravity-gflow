@@ -90,3 +90,69 @@ async def test_app_upload_input_file_and_preview(tmp_path: Path):
 
     bad = await srv.app_upload_input_file(filename="evil.exe", data_base64=png_b64)
     assert bad.is_error
+
+
+@pytest.mark.asyncio
+async def test_video_poster_chunk_and_frame_extraction(tmp_path: Path):
+    import base64
+    import subprocess
+    from gflow_bridge import resolve_ffmpeg_bin
+
+    ffmpeg_bin = resolve_ffmpeg_bin()
+    if not ffmpeg_bin:
+        pytest.skip("ffmpeg not installed")
+
+    set_data_dir(tmp_path)
+    uploads = tmp_path / "uploads"
+    uploads.mkdir(parents=True, exist_ok=True)
+    vid = uploads / "sample.mp4"
+    res_ff = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=160x280:d=0.6",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(vid),
+        ],
+        capture_output=True,
+    )
+    assert res_ff.returncode == 0 and vid.is_file()
+
+    # 1. Video cover thumbnail via app_get_media_preview
+    poster = await srv.app_get_media_preview(str(vid))
+    assert not poster.is_error
+    assert poster.structured_content is not None
+    assert poster.structured_content["kind"] == "video_poster"
+    assert poster.structured_content["data_uri"].startswith("data:image/")
+
+    # 2. Chunked playback read via app_get_video_chunk
+    collected = bytearray()
+    offset = 0
+    while True:
+        chunk_res = await srv.app_get_video_chunk(str(vid), offset=offset, length=65_536)
+        assert not chunk_res.is_error
+        sc = chunk_res.structured_content
+        assert sc is not None
+        collected.extend(base64.b64decode(sc["data_base64"]))
+        if sc["done"]:
+            break
+        offset = sc["next_offset"]
+    assert bytes(collected) == vid.read_bytes()
+
+    # 3. Last-frame extraction via app_extract_video_frame
+    ext_res = await srv.app_extract_video_frame(str(vid), mode="last")
+    assert not ext_res.is_error
+    esc = ext_res.structured_content
+    assert esc is not None
+    extracted_file = Path(esc["local_path"])
+    assert extracted_file.is_file()
+    assert esc["preview_data_uri"].startswith("data:image/")

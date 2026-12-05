@@ -2,12 +2,12 @@
 
 > 跨平台 **Antigravity 插件 + 可视化创作工作台（MCP App）+ Chrome 后台静默扩展（MV3）**，直接驱动你本机已登录的真实 Chrome 在后台标签页操作 [Google Flow](https://flow.google.com/)（Veo / Omni 1.2 / Nano Banana），支持 **macOS / Windows / Linux**，**零 Docker、零弹窗抢焦点、自带积分上限护栏**。
 
-![Google Flow Studio 预览（浅色模式）](assets/preview-light.png)
+![Google Flow Studio 预览（即梦深空暗黑画廊）](assets/preview-dark.png)
 
 <details>
-<summary>查看深色模式界面预览</summary>
+<summary>查看浅色画廊模式界面预览</summary>
 
-![Google Flow Studio 预览（深色模式）](assets/preview-dark.png)
+![Google Flow Studio 预览（明亮画廊模式）](assets/preview-light.png)
 
 </details>
 
@@ -39,11 +39,11 @@ Please install Google Flow Studio from https://github.com/zhiweicoding/antigravi
 
 - **真实 Chrome 后台静默运行，绝不抢焦点**：通过 Chrome MV3 扩展在后台标签页（`active: false`）执行正常页面交互，无需 Docker、不启动额外浏览器进程、不打断你当前的键盘输入与窗口切换。
 - **全平台开箱即用（macOS / Windows / Linux）**：纯 Python（`uv` 管理）+ 零构建 MV3 Chrome 扩展，通过本机回环认证 WebSocket（`ws://127.0.0.1:19420/ws`）通信，无需写 Windows 注册表或配置 Native Messaging Host。
-- **现代化双栏创作工作台**：
-  - 支持**拖拽上传 / 点击选图 / `⌘V` 粘贴图片**作为参考图（R2V / I2I）或首尾帧（I2V），告别手打本地路径；
-  - 可视化画幅比例切换（`9:16` / `16:9` / `1:1` / `4:3` / `3:4`）、时长与数量快选、`⌘+Enter` 快捷生成；
-  - 右侧实时 4 阶段进度条（派发任务 → 配置参数 → Flow 渲染 → 自动保存）、成品缩略图预览与一键打开输出目录；
-  - 自动跟随 Antigravity 浅色 / 深色主题。
+- **即梦 × Google Flow 风格全屏画廊 + 底部悬浮创作框（v0.4.0）**：
+  - **打开即是视觉画廊**：全宽瀑布网格 + 即梦对话流双视图一键切换，实时运行任务置顶显示 4 阶段渲染进度，不再在表单和列表间来回跳转；
+  - **视频真封面 + 面板内直接播放 + 精准抽帧续拍**：后端通过本机 `ffmpeg` 自动缓存视频真实封面，点击卡片直接在影院弹窗里播放 `.mp4`；支持一键**尾帧续拍**、**首帧复用**以及暂停时**截取任意当前帧直接填入首帧/尾帧**；
+  - **底部悬浮全能创作对话框**：原生复刻即梦左图右文布局，在对话框内直接操作**视频生成（首尾帧 / 全能参考）、图片生成、视频编辑、视频续写、高清超分**，支持拖拽上传 / 点击选图 / `⌘V` 粘贴图片、首尾帧一键互换、向上弹出式模型/画幅/时长胶囊参数栏与 `⌘+Enter` 极速发送；
+  - **明亮画廊 / 即梦深空暗黑影院一键切换**，同时默认自动跟随 Antigravity 宿主主题。
 - **提交前积分上限护栏**：默认开启 `max_credits` 护栏，在 Flow 提交渲染前自动读取页面预估报价，超限时自动中止且不扣费。
 - **可选双引擎（集成 `gflow-cli`）**：若本机已安装 `gflow-cli`，自动解锁离线 SQLite 素材库检索、视频编辑（Edit）、视频续写（Extend）、视频/图片超分（Upscale）以及 0 积分补下载。
 
