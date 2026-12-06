@@ -168,27 +168,138 @@
     return findVisibleByLigature(box, "button", "arrow_forward");
   }
 
-  function readVisibleCredits() {
-    const quoteEl = document.querySelector(SELECTORS.creditQuote);
-    if (quoteEl && isVisible(quoteEl)) {
-      const txt = (quoteEl.textContent || "").trim();
-      const m = txt.match(/(\d[\d,]*)/);
-      if (m) return { text: txt, value: Number(m[1].replace(/,/g, "")) };
+  let _cachedWizTokens = null;
+  let _rpcReqId = 1000 + Math.floor(Math.random() * 9000);
+
+  function extractWizFromText(text) {
+    if (!text) return null;
+    const pick = (key) => {
+      const m = text.match(new RegExp(`"${key}":"([^"]*)"`));
+      return m ? m[1] : null;
+    };
+    const at = pick("SNlM0e");
+    if (!at) return null;
+    return { at, fsid: pick("FdrFJe"), bl: pick("cfb2h") };
+  }
+
+  async function getWizTokens(forceRefresh = false) {
+    if (_cachedWizTokens && !forceRefresh) return _cachedWizTokens;
+    if (!forceRefresh) {
+      const scripts = document.querySelectorAll("script");
+      for (const sc of scripts) {
+        const txt = sc.textContent || "";
+        if (txt.includes("SNlM0e")) {
+          const parsed = extractWizFromText(txt);
+          if (parsed) {
+            _cachedWizTokens = parsed;
+            return parsed;
+          }
+        }
+      }
     }
-    // Try account / header credit pill
+    try {
+      const resp = await fetch("https://flow.google.com/", {
+        method: "GET",
+        credentials: "include",
+      });
+      if (!resp.ok) return null;
+      const html = await resp.text();
+      const parsed = extractWizFromText(html);
+      if (parsed) _cachedWizTokens = parsed;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  function parseNzlxgBalance(rawText) {
+    if (!rawText) return null;
+    const cleaned = rawText.replace(/^\)\]\}'\s*/, "");
+    const lines = cleaned.split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("[")) continue;
+      try {
+        const outer = JSON.parse(trimmed);
+        if (!Array.isArray(outer)) continue;
+        for (const frame of outer) {
+          if (Array.isArray(frame) && frame[0] === "wrb.fr" && frame[1] === "nzlxg" && typeof frame[2] === "string") {
+            const payload = JSON.parse(frame[2]);
+            if (Array.isArray(payload) && typeof payload[0] === "number" && Number.isFinite(payload[0]) && payload[0] >= 0) {
+              return Math.trunc(payload[0]);
+            }
+          }
+        }
+      } catch {
+        // continue scanning frames
+      }
+    }
+    return null;
+  }
+
+  async function fetchAccountCreditsViaRpc() {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const tokens = await getWizTokens(attempt > 0);
+      if (!tokens || !tokens.at) return null;
+      _rpcReqId += 100000;
+      const qs = new URLSearchParams({
+        rpcids: "nzlxg",
+        "source-path": "/",
+        hl: "en",
+        _reqid: String(_rpcReqId),
+        rt: "c",
+      });
+      if (tokens.bl) qs.set("bl", tokens.bl);
+      if (tokens.fsid) qs.set("f.sid", tokens.fsid);
+
+      const body = new URLSearchParams({
+        "f.req": JSON.stringify([[["nzlxg", "[]", null, "generic"]]]),
+        at: tokens.at,
+      });
+
+      try {
+        const resp = await fetch(`https://flow.google.com/_/AiSandboxAngularFrontend/data/batchexecute?${qs.toString()}`, {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
+            "x-same-domain": "1",
+          },
+          body: body.toString(),
+        });
+        if (resp.status === 400 || resp.status === 401) {
+          _cachedWizTokens = null;
+          continue;
+        }
+        if (!resp.ok) return null;
+        const text = await resp.text();
+        const bal = parseNzlxgBalance(text);
+        if (bal !== null) {
+          return { text: `${bal} credits`, value: bal, source: "nzlxg_rpc" };
+        }
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function readVisibleCredits() {
+    // Only match account/header balance pills; never confuse per-generation cost quote (`settings-credit-cost`) with balance
     const candidates = document.querySelectorAll("button, span, div");
     for (const el of candidates) {
       if (!isVisible(el) || el.children.length > 2) continue;
+      if (el.closest("flow-credit-cost-label, flow-prompt-box-settings")) continue;
       const t = (el.textContent || "").trim();
       if (/^\d[\d,]*\s*(credits?|积分)$/i.test(t)) {
         const m = t.match(/(\d[\d,]*)/);
-        return { text: t, value: m ? Number(m[1].replace(/,/g, "")) : null };
+        return { text: t, value: m ? Number(m[1].replace(/,/g, "")) : null, source: "dom" };
       }
     }
-    return { text: null, value: null };
+    return { text: null, value: null, source: null };
   }
 
-  function probeFlow() {
+  async function probeFlow() {
     dismissBlockingBanners();
     const url = location.href;
     const signedIn = !url.includes("accounts.google.com");
@@ -197,7 +308,11 @@
     const submit = findSubmitButton();
     const agentPressed = document.querySelector(SELECTORS.agentModePressed);
     const creditWarning = document.querySelector(SELECTORS.creditsWarning);
-    const credits = readVisibleCredits();
+
+    let credits = signedIn ? await fetchAccountCreditsViaRpc() : null;
+    if (!credits || credits.value === null) {
+      credits = readVisibleCredits();
+    }
 
     return {
       ok: true,
@@ -210,6 +325,7 @@
       credits_warning: Boolean(creditWarning && isVisible(creditWarning)),
       credits_text: credits.text,
       credits_value: credits.value,
+      credits_source: credits.source || null,
       selectors: {
         settingsTrigger: isVisible(trigger),
         composer: isVisible(composer),
@@ -741,8 +857,12 @@
       return false;
     }
     if (msg?.type === "gflow_probe") {
-      sendResponse(probeFlow());
-      return false;
+      void probeFlow()
+        .then((res) => sendResponse(res))
+        .catch((err) =>
+          sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }),
+        );
+      return true;
     }
     if (msg?.type === "gflow_cancel_task") {
       if (msg.job_id) CANCELLED_JOBS.add(msg.job_id);

@@ -508,8 +508,12 @@ async function refreshState(opts?: { refreshCredits?: boolean; probeAuth?: boole
       catalogLoadedKind = null;
     }
     applyState(next, !state);
-    if (opts?.refreshCredits && next.credits?.ok) {
-      showToast("ok", `当前积分：${next.credits.balance ?? "已更新"}`);
+    if (opts?.refreshCredits) {
+      if (next.credits?.ok) {
+        showToast("ok", `当前积分：${next.credits.balance ?? "已更新"}`);
+      } else if (next.credits?.error) {
+        showToast("error", next.credits.error, 5500);
+      }
     }
   }
 }

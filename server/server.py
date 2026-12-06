@@ -390,6 +390,51 @@ async def _live_check_auth(gflow_bin: str, profile: str = "", probe: bool = True
     return payload
 
 
+async def _check_credits_via_extension(cache_key: str = "default") -> dict[str, Any]:
+    checked_at = datetime.now(timezone.utc).isoformat()
+    probe = await ext_bridge.call_extension("probe_flow", {}, timeout=20.0)
+    if not probe.get("ok"):
+        return {
+            "ok": False,
+            "profile": "chrome-ext",
+            "balance": None,
+            "checked_at": checked_at,
+            "source": "chrome_ext",
+            "error": str(probe.get("error") or "Chrome 扩展检测失败，请确认扩展已连接"),
+        }
+    if not probe.get("signed_in"):
+        return {
+            "ok": False,
+            "profile": "chrome-ext",
+            "balance": None,
+            "checked_at": checked_at,
+            "source": "chrome_ext",
+            "error": "Chrome 后台 Flow 页面未登录，请点击“Chrome 就绪 → 切到 Chrome”登录账号",
+        }
+    val = probe.get("credits_value")
+    if val is None:
+        return {
+            "ok": False,
+            "profile": "chrome-ext",
+            "balance": None,
+            "checked_at": checked_at,
+            "source": "chrome_ext",
+            "error": "扩展暂未读取到积分余额：请在 chrome://extensions 点一次刷新扩展图标，再重试查积分。",
+        }
+    payload = {
+        "ok": True,
+        "profile": "chrome-ext",
+        "balance": float(val),
+        "tier": None,
+        "checked_at": checked_at,
+        "source": "chrome_ext",
+    }
+    cache_credits("default", payload)
+    if cache_key and cache_key != "default":
+        cache_credits(cache_key, payload)
+    return payload
+
+
 async def _collect_studio_state(
     *,
     initial_tab: str = "",
@@ -402,12 +447,26 @@ async def _collect_studio_state(
     updated_at = datetime.now(timezone.utc).isoformat()
     bridge_info = ext_bridge.status_snapshot()
     bridge_info["extension_dir"] = str(EXTENSION_DIR)
+    use_ext_silent = cfg.get("engine") == "chrome_ext" and ext_bridge.is_connected
 
     public_settings = {
         k: v for k, v in cfg.items() if k not in {"cached_credits", "cached_auth", "bridge_token"}
     }
 
     if not gflow_bin:
+        credits_info = cfg.get("cached_credits", {}).get("default")
+        auth_info = cfg.get("cached_auth", {}).get("default")
+        if refresh_credits and use_ext_silent:
+            credits_info = await _check_credits_via_extension("default")
+        if probe_auth and use_ext_silent:
+            p = await ext_bridge.call_extension("probe_flow", {}, timeout=20.0)
+            if p.get("ok"):
+                auth_info = {
+                    "signed_in": bool(p.get("signed_in")),
+                    "detail": f"Chrome 后台标签页 ({p.get('url') or ''})",
+                    "checked_at": updated_at,
+                }
+                cache_auth("default", auth_info)
         return {
             "ok": True,
             "updated_at": updated_at,
@@ -416,8 +475,8 @@ async def _collect_studio_state(
             "bridge": bridge_info,
             "active_profile": "",
             "profiles": [],
-            "credits": None,
-            "auth": None,
+            "credits": credits_info,
+            "auth": auth_info,
             "models": STATIC_MODELS_CATALOG,
             "projects": [],
             "recent_videos": [],
@@ -450,9 +509,22 @@ async def _collect_studio_state(
     auth_info = cfg.get("cached_auth", {}).get(profile_key) or cfg.get("cached_auth", {}).get("default")
 
     if refresh_credits:
-        credits_info = await _live_check_credits(gflow_bin, profile=active_profile)
+        if use_ext_silent:
+            credits_info = await _check_credits_via_extension(profile_key)
+        else:
+            credits_info = await _live_check_credits(gflow_bin, profile=active_profile)
     if probe_auth:
-        auth_info = await _live_check_auth(gflow_bin, profile=active_profile, probe=True)
+        if use_ext_silent:
+            p = await ext_bridge.call_extension("probe_flow", {}, timeout=20.0)
+            if p.get("ok"):
+                auth_info = {
+                    "signed_in": bool(p.get("signed_in")),
+                    "detail": f"Chrome 后台标签页 ({p.get('url') or ''})",
+                    "checked_at": updated_at,
+                }
+                cache_auth(profile_key, auth_info)
+        else:
+            auth_info = await _live_check_auth(gflow_bin, profile=active_profile, probe=True)
 
     succeeded = 0
     failed = 0
@@ -610,19 +682,10 @@ async def gflow_extension_open_tab(
 async def gflow_check_credits(profile: str = "") -> types.CallToolResult:
     cfg = load_settings()
     if cfg.get("engine") == "chrome_ext" and ext_bridge.is_connected and not profile.strip():
-        probe = await ext_bridge.call_extension("probe_flow", {}, timeout=20.0)
-        if probe.get("ok") and probe.get("credits_value") is not None:
-            checked_at = datetime.now(timezone.utc).isoformat()
-            payload = {
-                "ok": True,
-                "profile": "chrome-ext",
-                "balance": probe["credits_value"],
-                "tier": None,
-                "checked_at": checked_at,
-                "source": "chrome_ext",
-            }
-            cache_credits("default", payload)
-            return _ok_result(format_credits_text(payload), payload)
+        res = await _check_credits_via_extension(str(cfg.get("default_profile") or "default"))
+        if not res.get("ok"):
+            return _error_result(str(res.get("error") or format_credits_text(res)), res)
+        return _ok_result(format_credits_text(res), res)
 
     gflow_bin = _get_gflow_bin()
     if not gflow_bin:
@@ -641,15 +704,18 @@ async def gflow_check_credits(profile: str = "") -> types.CallToolResult:
     meta=MODEL_AND_APP_META,
 )
 async def gflow_check_auth(profile: str = "", probe: bool = True) -> types.CallToolResult:
+    cfg = load_settings()
+    if cfg.get("engine") == "chrome_ext" and ext_bridge.is_connected and not profile.strip():
+        p = await ext_bridge.call_extension("probe_flow", {}, timeout=20.0)
+        if p.get("ok"):
+            return _ok_result(
+                f"Chrome Flow tab signed_in={p.get('signed_in')} ({p.get('url')})",
+                {"ok": True, "signed_in": p.get("signed_in"), "source": "chrome_ext", "probe": p},
+            )
+        return _error_result(str(p.get("error") or "Chrome Flow tab probe failed"), p)
+
     gflow_bin = _get_gflow_bin()
     if not gflow_bin:
-        if ext_bridge.is_connected:
-            p = await ext_bridge.call_extension("probe_flow", {}, timeout=20.0)
-            if p.get("ok"):
-                return _ok_result(
-                    f"Chrome Flow tab signed_in={p.get('signed_in')} ({p.get('url')})",
-                    {"ok": True, "signed_in": p.get("signed_in"), "source": "chrome_ext", "probe": p},
-                )
         return _error_result("Neither Chrome extension nor gflow CLI is available.")
     res = await _live_check_auth(gflow_bin, profile=profile, probe=probe)
     status_word = "active" if res.get("signed_in") else ("not probed" if not probe else "expired / needs login")

@@ -156,3 +156,31 @@ async def test_video_poster_chunk_and_frame_extraction(tmp_path: Path):
     extracted_file = Path(esc["local_path"])
     assert extracted_file.is_file()
     assert esc["preview_data_uri"].startswith("data:image/")
+
+
+@pytest.mark.asyncio
+async def test_refresh_credits_uses_chrome_extension_never_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    set_data_dir(tmp_path)
+    update_settings({"engine": "chrome_ext"})
+
+    # Pretend Chrome extension is connected and returns 880 credits silently
+    monkeypatch.setattr(type(srv.ext_bridge), "is_connected", property(lambda self: True))
+
+    async def fake_call_ext(action: str, payload: dict, timeout: float = 20.0):
+        assert action == "probe_flow"
+        return {"ok": True, "signed_in": True, "credits_value": 880, "url": "https://flow.google.com/"}
+
+    monkeypatch.setattr(srv.ext_bridge, "call_extension", fake_call_ext)
+
+    async def fail_cli(*args, **kwargs):
+        raise AssertionError("CLI credits check must NOT be invoked when chrome_ext is connected")
+
+    monkeypatch.setattr(srv, "_live_check_credits", fail_cli)
+    monkeypatch.setattr(srv, "resolve_gflow_bin", lambda override="": None)
+
+    res = await srv.app_get_state(refresh_credits=True)
+    assert not res.is_error
+    assert res.structured_content is not None
+    assert res.structured_content["credits"]["ok"] is True
+    assert res.structured_content["credits"]["balance"] == 880.0
+    assert res.structured_content["credits"]["source"] == "chrome_ext"
